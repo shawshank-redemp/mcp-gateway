@@ -1,4 +1,4 @@
-import {Request,Response,NextFunction} from "express";
+import type {Request,Response,NextFunction} from "express";
 
 const buckets = new Map<string,{
     tokens:number,
@@ -10,7 +10,7 @@ export function rateLimiter(
     res : Response,
     next : NextFunction // used in express middleware , to pass control to the next middleware
 ){
-    const clientid = req.ip ?? "unknown";
+   const clientid = (req.headers["x-client-id"] as string) || req.ip || "unknown";
     let bucket = buckets.get(clientid); //get the token and time of this id if he is old user 
     const now = Date.now();
     if(!bucket){
@@ -33,4 +33,7 @@ export function rateLimiter(
     }
     bucket.tokens-=1;
     next();
+}
+export function resetBuckets() {
+    buckets.clear();
 }
