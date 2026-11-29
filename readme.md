@@ -1,11 +1,11 @@
 # MCP Gateway Reliability Proxy
 
-A TypeScript-based HTTP gateway that sits between clients and upstream MCP-style services, adding reliability mechanisms to protect against upstream failures.
+A TypeScript-based HTTP gateway that sits in front of upstream MCP-style services, adding reliability mechanisms to protect against upstream failures.
 
 ## Architecture
 
 ```text
-             Client
+      Incoming HTTP Request
                 |
                 v
        MCP Gateway (3000)
@@ -22,9 +22,6 @@ A TypeScript-based HTTP gateway that sits between clients and upstream MCP-style
                 |
                 v
           HTTP Response
-                |
-                v
-             Client
 ```
 
 ## Features
