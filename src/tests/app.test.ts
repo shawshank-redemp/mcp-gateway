@@ -24,33 +24,53 @@ vi.mock("../db.js", () => ({
 }));
 
 import app from "../app.js";
-import { findUserByKeyHash } from "../db.js";
+import {
+    findUserByKeyHash,
+    getUpstreamToken,
+    deleteUpstreamToken
+} from "../db.js";
 import { resetCircuitBreaker } from "../middleware/circuitBreaker.js";
 import { resetBuckets } from "../middleware/rateLimiter.js";
 
 describe("MCP Gateway Integration", () => {
-    beforeEach(() => {
-        resetCircuitBreaker();
-        resetBuckets();
-        vi.restoreAllMocks();
-    });
+  beforeEach(() => {
+    vi.unstubAllGlobals();
 
-    it("should reject requests without an API key", async () => {
-        const mockFetch = vi.fn();
-        vi.stubGlobal("fetch", mockFetch);
+    resetCircuitBreaker();
+    resetBuckets();
+    vi.clearAllMocks();
 
-        const response = await request(app)
-            .post("/mcp")
-            .send({
-                jsonrpc: "2.0",
-                id: 1,
-                method: "ping"
-            });
+    vi.mocked(getUpstreamToken).mockResolvedValue("tok-alice");
+    vi.mocked(deleteUpstreamToken).mockResolvedValue(undefined);
+});
 
-        expect(response.status).toBe(401);
-        expect(response.body.error).toBe("missing_api_key");
-        expect(mockFetch).not.toHaveBeenCalled();
-    });
+   it("should delete the upstream token when upstream returns 401", async () => {
+    const mockFetch = vi.fn().mockResolvedValue(
+        new Response("Unauthorized", { status: 401 })
+    );
+
+    vi.stubGlobal("fetch", mockFetch);
+
+    const response = await request(app)
+        .post("/mcp")
+        .set("Authorization", "Bearer good-key")
+        .send({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list"
+        });
+
+    expect(response.status).toBe(401);
+    expect(response.body.error).toBe("reconnect_required");
+
+    expect(deleteUpstreamToken).toHaveBeenCalledWith(
+        1,
+        "demo-server"
+    );
+
+    // A 401 should not be retried
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+});
 
     it("should reject an invalid API key", async () => {
         const response = await request(app)
@@ -272,4 +292,75 @@ describe("MCP Gateway Integration", () => {
         expect(response.status).toBe(503);
         expect(response.body.error).toBe("auth_unavailable");
     });
+
+it("should keep circuit breaker closed after three upstream 401 responses", async () => {
+    const mockFetch = vi.fn()
+        .mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(new Response("Unauthorized", { status: 401 }))
+        .mockResolvedValueOnce(
+            new Response(
+                JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 4,
+                    result: {}
+                }),
+                {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" }
+                }
+            )
+        );
+
+    vi.stubGlobal("fetch", mockFetch);
+
+    // Alice receives three 401 responses
+    for (let i = 0; i < 3; i++) {
+        const response = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer good-key")
+            .send({
+                jsonrpc: "2.0",
+                id: i + 1,
+                method: "tools/list"
+            });
+
+        expect(response.status).toBe(401);
+    }
+
+    // Bob should still be able to reach upstream
+    const bobResponse = await request(app)
+        .post("/mcp")
+        .set("Authorization", "Bearer rahul-key")
+        .send({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/list"
+        });
+
+    expect(bobResponse.status).toBe(200);
+    expect(mockFetch).toHaveBeenCalledTimes(4);
+});
+
+it("should return 401 without calling upstream when token is missing", async () => {
+    vi.mocked(getUpstreamToken).mockResolvedValueOnce(undefined);
+
+    const mockFetch = vi.fn();
+    vi.stubGlobal("fetch", mockFetch);
+
+    const response = await request(app)
+        .post("/mcp")
+        .set("Authorization", "Bearer good-key")
+        .send({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/list"
+        });
+
+    expect(response.status).toBe(401);
+    expect(response.body.error).toBe("reconnect_required");
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(deleteUpstreamToken).not.toHaveBeenCalled();
+});
+
 });

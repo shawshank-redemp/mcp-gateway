@@ -1,14 +1,19 @@
+
 import { describe, it, expect, beforeEach, vi } from "vitest";
+
 import {
     circuitBreaker,
     recordFailure,
     resetCircuitBreaker,
     recordSuccess,
+    recordNeutral
 } from "../middleware/circuitBreaker.js";
 
 describe("Circuit Breaker", () => {
+
     beforeEach(() => {
         resetCircuitBreaker();
+        vi.useRealTimers();
     });
 
     it("should reject requests after 3 failures", () => {
@@ -30,63 +35,106 @@ describe("Circuit Breaker", () => {
         expect(res.status).toHaveBeenCalledWith(503);
         expect(next).not.toHaveBeenCalled();
     });
+
     it("should transition from OPEN to HALF_OPEN after 10 seconds", () => {
-    vi.useFakeTimers();
+        vi.useFakeTimers();
 
-    recordFailure();
-    recordFailure();
-    recordFailure();
+        recordFailure();
+        recordFailure();
+        recordFailure();
 
-    vi.advanceTimersByTime(10001);
+        vi.advanceTimersByTime(10001);
 
-    const req = {} as any;
-    const res = {
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn().mockReturnThis()
-    } as any;
-    const next = vi.fn();
+        const req = {} as any;
 
-    circuitBreaker(req, res, next);
+        const res = {
+            status: vi.fn().mockReturnThis(),
+            json: vi.fn().mockReturnThis()
+        } as any;
 
-    expect(next).toHaveBeenCalled();
-    expect(res.status).not.toHaveBeenCalled();
+        const next = vi.fn();
 
-    vi.useRealTimers();
-});
-it("should close the circuit after a successful trial request", () => {
-    vi.useFakeTimers();
+        circuitBreaker(req, res, next);
 
-    recordFailure();
-    recordFailure();
-    recordFailure();
+        expect(next).toHaveBeenCalled();
+        expect(res.status).not.toHaveBeenCalled();
+    });
 
-    vi.advanceTimersByTime(10001);
+    it("should close the circuit after a successful trial request", () => {
+        vi.useFakeTimers();
 
-    // First request moves circuit to HALF_OPEN
-    const req = {} as any;
-    const res = {
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn()
-    } as any;
-    const next = vi.fn();
+        recordFailure();
+        recordFailure();
+        recordFailure();
 
-    circuitBreaker(req, res, next);
+        vi.advanceTimersByTime(10001);
 
-    // Simulate successful upstream response
-    recordSuccess();
+        const req = {} as any;
 
-    // Another request should now pass
-    const nextAfterSuccess = vi.fn();
-    const resAfterSuccess = {
-        status: vi.fn().mockReturnThis(),
-        json: vi.fn()
-    } as any;
+        const res = {
+            status: vi.fn().mockReturnThis(),
+            json: vi.fn()
+        } as any;
 
-    circuitBreaker(req, resAfterSuccess, nextAfterSuccess);
+        const next = vi.fn();
 
-    expect(nextAfterSuccess).toHaveBeenCalled();
-    expect(resAfterSuccess.status).not.toHaveBeenCalled();
+        // First request moves circuit to HALF_OPEN
+        circuitBreaker(req, res, next);
 
-    vi.useRealTimers();
-});
+        expect(next).toHaveBeenCalled();
+
+        // Simulate successful upstream response
+        recordSuccess();
+
+        // Another request should now pass
+        const nextAfterSuccess = vi.fn();
+
+        const resAfterSuccess = {
+            status: vi.fn().mockReturnThis(),
+            json: vi.fn()
+        } as any;
+
+        circuitBreaker(req, resAfterSuccess, nextAfterSuccess);
+
+        expect(nextAfterSuccess).toHaveBeenCalled();
+        expect(resAfterSuccess.status).not.toHaveBeenCalled();
+    });
+
+    it("should release HALF_OPEN probe after a neutral response", () => {
+        vi.useFakeTimers();
+
+        recordFailure();
+        recordFailure();
+        recordFailure();
+
+        vi.advanceTimersByTime(10001);
+
+        const req = {} as any;
+
+        const createResponse = () => ({
+            status: vi.fn().mockReturnThis(),
+            json: vi.fn().mockReturnThis()
+        }) as any;
+
+        // First request enters HALF_OPEN
+        const res1 = createResponse();
+        const next1 = vi.fn();
+
+        circuitBreaker(req, res1, next1);
+
+        expect(next1).toHaveBeenCalled();
+
+        // Simulate a neutral response, such as upstream 401
+        recordNeutral();
+
+        // Another request should now be allowed
+        const res2 = createResponse();
+        const next2 = vi.fn();
+
+        circuitBreaker(req, res2, next2);
+
+        expect(next2).toHaveBeenCalled();
+        expect(res2.status).not.toHaveBeenCalled();
+    });
+
 });

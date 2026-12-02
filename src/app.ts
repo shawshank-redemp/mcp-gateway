@@ -1,11 +1,16 @@
 
 import express from "express";
 import { apiKeyAuth } from "./middleware/auth.js";
-import { getUpstreamToken } from "./db.js";
+import {
+    getUpstreamToken,
+    deleteUpstreamToken
+} from "./db.js";
+
 import {
     circuitBreaker,
     recordSuccess,
-    recordFailure
+    recordFailure,
+    recordNeutral
 } from "./middleware/circuitBreaker.js";
 
 import { rateLimiter } from "./middleware/rateLimiter.js";
@@ -58,34 +63,47 @@ app.post(
                 }
             });
         }
+
         const userId = res.locals.userId as number;
 
-            let upstreamToken: string | undefined;
+        // 2. Retrieve the user's upstream token
+        let upstreamToken: string | undefined;
 
-            try {
-                upstreamToken = await getUpstreamToken(userId, "demo-server");
-            } catch (error) {
-                console.error("Failed to retrieve upstream token:", error);
+        try {
+            upstreamToken = await getUpstreamToken(
+                userId,
+                "demo-server"
+            );
+        } catch (error) {
+            console.error(
+                "Failed to retrieve upstream token:",
+                error
+            );
 
-                return res.status(503).json({
-                    error: "upstream_auth_unavailable"
-                });
-            }
+            return res.status(503).json({
+                error: "upstream_auth_unavailable"
+            });
+        }
 
-            if (!upstreamToken) {
-                return res.status(401).json({
-                    error: "reconnect_required"
-                });
-            }
+        // 3. Handle missing upstream token
+        if (!upstreamToken) {
+            recordNeutral();
 
-        // 2. Decide retry count based on MCP method
+            return res.status(401).json({
+                error: "reconnect_required",
+                upstream: "demo-server",
+                message: "No active connection to demo-server. Please reconnect."
+            });
+        }
+
+        // 4. Decide retry count based on MCP method
         const method = body.method;
         const maxRetries = SAFE_METHODS.has(method) ? 2 : 0;
 
         console.log("MCP method:", method);
         console.log("Maximum retries:", maxRetries);
 
-        // 3. One deadline for the entire request
+        // 5. One deadline for the entire request
         const deadline = Date.now() + 8000;
 
         try {
@@ -95,10 +113,10 @@ app.post(
                     const upstream = await fetch(UPSTREAM_URL, {
                         method: "POST",
                         headers: {
-                        "Content-Type": "application/json",
-                        "Accept": "application/json, text/event-stream",
-                        "Authorization": `Bearer ${upstreamToken}`
-                    },
+                            "Content-Type": "application/json",
+                            "Accept": "application/json, text/event-stream",
+                            "Authorization": `Bearer ${upstreamToken}`
+                        },
                         body: JSON.stringify(body),
                         signal
                     });
@@ -127,15 +145,41 @@ app.post(
                 }
             );
 
-            // 4. Circuit breaker: 2xx means upstream is healthy
-            if (upstreamResponse.status >= 200 &&
-                upstreamResponse.status < 300) {
+            // 6. Handle revoked or expired upstream credentials
+            if (upstreamResponse.status === 401) {
+
+                try {
+                    await deleteUpstreamToken(
+                        userId,
+                        "demo-server"
+                    );
+                } catch (error) {
+                    console.error(
+                        "Failed to delete stale upstream token:",
+                        error
+                    );
+                }
+
+                recordNeutral();
+
+                return res.status(401).json({
+                    error: "reconnect_required",
+                    upstream: "demo-server",
+                    message: "Your access to demo-server expired or was revoked. Please reconnect."
+                });
+            }
+
+            // 7. Circuit breaker: 2xx means upstream is healthy
+            if (
+                upstreamResponse.status >= 200 &&
+                upstreamResponse.status < 300
+            ) {
                 recordSuccess();
             }
 
-            // 5. 4xx responses are neutral
+            // 8. Other 4xx responses are neutral
 
-            // 6. Pass upstream response through
+            // 9. Pass upstream response through
             return res
                 .status(upstreamResponse.status)
                 .set("Content-Type", upstreamResponse.contentType)

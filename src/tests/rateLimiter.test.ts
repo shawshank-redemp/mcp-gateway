@@ -1,9 +1,17 @@
 
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+    describe,
+    it,
+    expect,
+    beforeEach,
+    afterEach,
+    vi
+} from "vitest";
+
 import request from "supertest";
 import { createHash } from "node:crypto";
 
-// Mock PostgreSQL authentication
+// Mock PostgreSQL authentication and upstream tokens
 vi.mock("../db.js", () => ({
     findUserByKeyHash: vi.fn(async (hash: string) => {
         const shashankHash = createHash("sha256")
@@ -19,19 +27,26 @@ vi.mock("../db.js", () => ({
 
         return undefined;
     }),
+
     getUpstreamToken: vi.fn(),
     deleteUpstreamToken: vi.fn()
 }));
 
 import app from "../app.js";
+import { getUpstreamToken } from "../db.js";
 import { resetBuckets } from "../middleware/rateLimiter.js";
 import { resetCircuitBreaker } from "../middleware/circuitBreaker.js";
 
 describe("Sliding Window Rate Limiter", () => {
 
     beforeEach(() => {
+        vi.unstubAllGlobals();
+
         resetBuckets();
         resetCircuitBreaker();
+
+        // Give every authenticated user a valid upstream token
+        vi.mocked(getUpstreamToken).mockResolvedValue("tok-alice");
 
         // Return a fresh successful response for every upstream request
         vi.stubGlobal(

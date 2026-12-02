@@ -61,6 +61,8 @@ export function recordSuccess() {
     halfOpenRequest = false;
 }
 
+// A neutral response does not indicate upstream failure or success.
+// Release the half-open probe so another request can try.
 export function recordNeutral() {
     if (state === "HALF_OPEN") {
         halfOpenRequest = false;
