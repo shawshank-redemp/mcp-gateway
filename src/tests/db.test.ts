@@ -19,7 +19,7 @@ const fixture: {
     keyHash: `test-key-hash-${randomUUID()}`
 };
 
-describe("PostgreSQL integration", () => {
+describe.skipIf(!process.env.DATABASE_URL)("PostgreSQL integration", () => {
 
     beforeAll(async () => {
         const user = await pool.query(
