@@ -1,75 +1,137 @@
+
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import request from "supertest";
-import { resetCircuitBreaker } from "../middleware/circuitBreaker.js";
+
 import app from "../app.js";
 import { resetBuckets } from "../middleware/rateLimiter.js";
-describe("Token Bucket Rate Limiter", () => {
+import { resetCircuitBreaker } from "../middleware/circuitBreaker.js";
+
+describe("Sliding Window Rate Limiter", () => {
 
     beforeEach(() => {
         resetBuckets();
         resetCircuitBreaker();
     });
 
-    it("should allow the first 5 requests and reject the 6th", async () => {
-
-    for (let i = 0; i < 5; i++) {
-    const response = await request(app).get("/health");
-    expect(response.status).toBe(200);
-    }
-    const response = await request(app).get("/health");
-    expect(response.status).toBe(429);
-
+    afterEach(() => {
+        vi.restoreAllMocks();
     });
-    it("should refill tokens after 3 seconds", async () => {
-    // Empty the bucket
-    for (let i = 0; i < 5; i++) {
-        await request(app).get("/health");
-    }
 
-    // Confirm bucket is empty
-    const blocked = await request(app).get("/health");
-    expect(blocked.status).toBe(429);
+    it("allows 100 requests and rejects the 101st with Retry-After", async () => {
 
-    // Wait 3 seconds using a controlled clock
-    let currentTime = Date.now();
-    const dateNowSpy = vi.spyOn(Date, "now")
-        .mockImplementation(() => currentTime);
+        for (let i = 0; i < 100; i++) {
+            const r = await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
 
-    currentTime += 3000;
+            expect(r.status).toBe(200);
+        }
 
-    // Three requests should succeed
-    for (let i = 0; i < 3; i++) {
-        const response = await request(app).get("/health");
-        expect(response.status).toBe(200);
-    }
-
-    // Fourth request should be rejected
-    const fourth = await request(app).get("/health");
-    expect(fourth.status).toBe(429);
-
-    dateNowSpy.mockRestore();
-});
-it("should maintain separate buckets for different clients", async () => {
-    // Client A consumes all 5 tokens
-    for (let i = 0; i < 5; i++) {
-        await request(app)
+        const blocked = await request(app)
             .get("/health")
-            .set("x-client-id", "client-A");
-    }
+            .set("x-client-id", "A");
 
-    // Client A should be blocked
-    const responseA = await request(app)
-        .get("/health")
-        .set("x-client-id", "client-A");
+        expect(blocked.status).toBe(429);
+        expect(blocked.headers["retry-after"]).toBeDefined();
+    });
 
-    expect(responseA.status).toBe(429);
+    it("allows requests again after 60 seconds", async () => {
 
-    // Client B should still be allowed
-    const responseB = await request(app)
-        .get("/health")
-        .set("x-client-id", "client-B");
+        let now = Date.now();
+        vi.spyOn(Date, "now").mockImplementation(() => now);
 
-    expect(responseB.status).toBe(200);
-});
+        for (let i = 0; i < 100; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(429);
+
+        now += 60_000;
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(200);
+    });
+
+    it("does not count rejected (429) requests", async () => {
+
+        let now = Date.now();
+        vi.spyOn(Date, "now").mockImplementation(() => now);
+
+        for (let i = 0; i < 100; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        // These requests should all be rejected.
+        for (let i = 0; i < 50; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        now += 60_000;
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(200);
+    });
+
+    it("keeps separate windows per client", async () => {
+
+        for (let i = 0; i < 100; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(429);
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "B")).status
+        ).toBe(200);
+    });
+
+    it("allows requests when older slots leave the rolling window", async () => {
+
+        let now = Date.now();
+        vi.spyOn(Date, "now").mockImplementation(() => now);
+
+        // 60 requests at t = 0
+        for (let i = 0; i < 60; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        // Move forward 30 seconds
+        now += 30_000;
+
+        // 40 more requests at t = 30 seconds
+        for (let i = 0; i < 40; i++) {
+            await request(app)
+                .get("/health")
+                .set("x-client-id", "A");
+        }
+
+        // Total = 100, so the next request is rejected.
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(429);
+
+        // Move to t = 61 seconds. The first 60 requests have expired.
+        now += 31_000;
+
+        expect(
+            (await request(app).get("/health").set("x-client-id", "A")).status
+        ).toBe(200);
+    });
 
 });

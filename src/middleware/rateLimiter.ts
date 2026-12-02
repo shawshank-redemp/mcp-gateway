@@ -1,41 +1,43 @@
-import type {Request,Response,NextFunction} from "express";
+import type { Request, Response, NextFunction } from "express";
 
-const buckets = new Map<string,{
-    tokens:number,
-    lastRefillTime:number;
-}>();
+const SLOT_MS = 10_000;          // each slot covers 10 seconds
+const SLOTS = 6;                 // 6 slots = 60-second window
+const LIMIT = 100;               // max requests per window
 
-export function rateLimiter(
-    req : Request,
-    res : Response,
-    next : NextFunction // used in express middleware , to pass control to the next middleware
-){
-   const clientid = (req.headers["x-client-id"] as string) || req.ip || "unknown"; //treat this value as string, if id exist use it , else if ip exist use it 
-   // if both exist take first one id if none exist use unknown ths us logical or 
-    let bucket = buckets.get(clientid); //get the token and time of this id if he is old user 
+// clientId -> (slotIndex -> count)
+const windows = new Map<string, Map<number, number>>();
+
+export function rateLimiter(req: Request, res: Response, next: NextFunction) {
+    const clientId = (req.headers["x-client-id"] as string) || req.ip || "unknown";
     const now = Date.now();
-    if(!bucket){
-        bucket={
-            tokens:5,
-            lastRefillTime : Date.now(),
-        };
-        buckets.set(clientid,bucket);
-    }
-    //if user already exists then calcuate new tokens based on present time 
-    const elapsedseconds = (now - bucket.lastRefillTime)/1000; //total seconds happened
-    const newTokens = Math.min(5,bucket.tokens+elapsedseconds*1); // caluctate newtokens in his bucket
-    bucket.tokens = newTokens; //for updation
-    bucket.lastRefillTime = now;
+    const currentSlot = Math.floor(now / SLOT_MS);
 
-  
-    if(bucket.tokens<1){
-        return res.status(429).json({
-            error:"Too many requests"
-        });
+    const window = windows.get(clientId) ?? new Map<number, number>();
+
+    // 1. Drop slots that are outside the 60-second window
+    for (const slot of window.keys()) {
+        if (slot <= currentSlot - SLOTS) window.delete(slot);
     }
-    bucket.tokens-=1;
+
+    // 2. Count requests in the window
+    let total = 0;
+    for (const count of window.values()) total += count;
+
+    // 3. Over the limit -> reject, and do NOT count this request
+    if (total >= LIMIT) {
+        const oldestSlot = Math.min(...window.keys());
+        const freesAt = (oldestSlot + SLOTS) * SLOT_MS;           // when oldest slot leaves
+        const retryAfterSec = Math.max(1, Math.ceil((freesAt - now) / 1000));
+        res.set("Retry-After", String(retryAfterSec));
+        return res.status(429).json({ error: "rate_limited", retry_after_seconds: retryAfterSec });
+    }
+
+    // 4. Allowed -> count it in the current slot
+    window.set(currentSlot, (window.get(currentSlot) ?? 0) + 1);
+    windows.set(clientId, window);
     next();
 }
-export function resetBuckets() {
-    buckets.clear();
+
+export function resetBuckets() {   // keep the name so existing imports still work
+    windows.clear();
 }

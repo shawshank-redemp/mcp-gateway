@@ -154,7 +154,6 @@ app.post("/mcp", async (req: Request, res: Response) => {
         // Create a fresh stateless transport
 
         const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
              enableJsonResponse: true
         });
 
