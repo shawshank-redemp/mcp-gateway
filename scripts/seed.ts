@@ -19,30 +19,29 @@ const users = [
 ];
 
 async function seed() {
-    try {
-        await pool.query("BEGIN");
+    const client = await pool.connect();
 
-        // Reset local demo data
-        await pool.query(
+    try {
+        await client.query("BEGIN");
+
+        await client.query(
             "TRUNCATE upstream_tokens, api_keys, users RESTART IDENTITY CASCADE"
         );
 
         for (const user of users) {
-            const result = await pool.query(
+            const result = await client.query(
                 "INSERT INTO users (name) VALUES ($1) RETURNING id",
                 [user.name]
             );
 
             const userId: number = result.rows[0].id;
 
-            // Store only the SHA-256 hash of the API key
-            await pool.query(
+            await client.query(
                 "INSERT INTO api_keys (user_id, key_hash) VALUES ($1, $2)",
                 [userId, sha256(user.apiKey)]
             );
 
-            // Store the upstream token
-            await pool.query(
+            await client.query(
                 `INSERT INTO upstream_tokens (user_id, upstream, token)
                  VALUES ($1, 'demo-server', $2)`,
                 [userId, user.upstreamToken]
@@ -51,13 +50,14 @@ async function seed() {
             console.log(`Seeded ${user.name}: API key = ${user.apiKey}`);
         }
 
-        await pool.query("COMMIT");
+        await client.query("COMMIT");
         console.log("Database seeding completed successfully!");
     } catch (error) {
-        await pool.query("ROLLBACK");
+        await client.query("ROLLBACK");
         console.error("Seeding failed:", error);
         process.exitCode = 1;
     } finally {
+        client.release();
         await pool.end();
     }
 }
