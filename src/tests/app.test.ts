@@ -1,8 +1,30 @@
 
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import request from "supertest";
+import { createHash } from "node:crypto";
+
+// Mock database before importing the app
+vi.mock("../db.js", () => ({
+    findUserByKeyHash: vi.fn(async (hash: string) => {
+        const goodKeyHash = createHash("sha256")
+            .update("good-key")
+            .digest("hex");
+
+        const rahulKeyHash = createHash("sha256")
+            .update("rahul-key")
+            .digest("hex");
+
+        if (hash === goodKeyHash) return 1;
+        if (hash === rahulKeyHash) return 2;
+
+        return undefined;
+    }),
+    getUpstreamToken: vi.fn(),
+    deleteUpstreamToken: vi.fn()
+}));
 
 import app from "../app.js";
+import { findUserByKeyHash } from "../db.js";
 import { resetCircuitBreaker } from "../middleware/circuitBreaker.js";
 import { resetBuckets } from "../middleware/rateLimiter.js";
 
@@ -11,6 +33,69 @@ describe("MCP Gateway Integration", () => {
         resetCircuitBreaker();
         resetBuckets();
         vi.restoreAllMocks();
+    });
+
+    it("should reject requests without an API key", async () => {
+        const mockFetch = vi.fn();
+        vi.stubGlobal("fetch", mockFetch);
+
+        const response = await request(app)
+            .post("/mcp")
+            .send({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ping"
+            });
+
+        expect(response.status).toBe(401);
+        expect(response.body.error).toBe("missing_api_key");
+        expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it("should reject an invalid API key", async () => {
+        const response = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer wrong-key")
+            .send({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ping"
+            });
+
+        expect(response.status).toBe(401);
+        expect(response.body.error).toBe("invalid_api_key");
+    });
+
+    it("should allow a valid API key and reach upstream", async () => {
+        const mockFetch = vi.fn().mockImplementation(() =>
+            Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: 1,
+                        result: {}
+                    }),
+                    {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" }
+                    }
+                )
+            )
+        );
+
+        vi.stubGlobal("fetch", mockFetch);
+
+        const response = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer good-key")
+            .send({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ping"
+            });
+
+        expect(response.status).toBe(200);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
     });
 
     it("should retry tools/list twice and succeed on the third attempt", async () => {
@@ -35,7 +120,7 @@ describe("MCP Gateway Integration", () => {
 
         const response = await request(app)
             .post("/mcp")
-            .set("x-client-id", "test-list")
+            .set("Authorization", "Bearer good-key")
             .send({
                 jsonrpc: "2.0",
                 id: 1,
@@ -55,7 +140,7 @@ describe("MCP Gateway Integration", () => {
 
         const response = await request(app)
             .post("/mcp")
-            .set("x-client-id", "test-call")
+            .set("Authorization", "Bearer good-key")
             .send({
                 jsonrpc: "2.0",
                 id: 2,
@@ -71,22 +156,24 @@ describe("MCP Gateway Integration", () => {
     });
 
     it("should pass through HTTP 200 with isError true without retrying", async () => {
-        const mockFetch = vi.fn().mockResolvedValue(
-            new Response(
-                JSON.stringify({
-                    jsonrpc: "2.0",
-                    id: 3,
-                    result: {
-                        isError: true,
-                        content: [
-                            { type: "text", text: "Tool execution failed" }
-                        ]
+        const mockFetch = vi.fn().mockImplementation(() =>
+            Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: 3,
+                        result: {
+                            isError: true,
+                            content: [
+                                { type: "text", text: "Tool execution failed" }
+                            ]
+                        }
+                    }),
+                    {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" }
                     }
-                }),
-                {
-                    status: 200,
-                    headers: { "Content-Type": "application/json" }
-                }
+                )
             )
         );
 
@@ -94,7 +181,7 @@ describe("MCP Gateway Integration", () => {
 
         const response = await request(app)
             .post("/mcp")
-            .set("x-client-id", "test-tool-error")
+            .set("Authorization", "Bearer good-key")
             .send({
                 jsonrpc: "2.0",
                 id: 3,
@@ -108,5 +195,81 @@ describe("MCP Gateway Integration", () => {
         expect(response.status).toBe(200);
         expect(response.body.result.isError).toBe(true);
         expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("should use separate rate limits for different users", async () => {
+        const mockFetch = vi.fn().mockImplementation(() =>
+            Promise.resolve(
+                new Response(
+                    JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: 1,
+                        result: {}
+                    }),
+                    {
+                        status: 200,
+                        headers: { "Content-Type": "application/json" }
+                    }
+                )
+            )
+        );
+
+        vi.stubGlobal("fetch", mockFetch);
+
+        // Shashank consumes his 100 requests
+        for (let i = 0; i < 100; i++) {
+            const response = await request(app)
+                .post("/mcp")
+                .set("Authorization", "Bearer good-key")
+                .send({
+                    jsonrpc: "2.0",
+                    id: i,
+                    method: "ping"
+                });
+
+            expect(response.status).toBe(200);
+        }
+
+        // Shashank's 101st request is rejected
+        const shashankResponse = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer good-key")
+            .send({
+                jsonrpc: "2.0",
+                id: 101,
+                method: "ping"
+            });
+
+        expect(shashankResponse.status).toBe(429);
+
+        // Rahul has an independent rate limit
+        const rahulResponse = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer rahul-key")
+            .send({
+                jsonrpc: "2.0",
+                id: 102,
+                method: "ping"
+            });
+
+        expect(rahulResponse.status).toBe(200);
+    });
+
+    it("should return 503 when the authentication database fails", async () => {
+        vi.mocked(findUserByKeyHash).mockRejectedValueOnce(
+            new Error("Database unavailable")
+        );
+
+        const response = await request(app)
+            .post("/mcp")
+            .set("Authorization", "Bearer good-key")
+            .send({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ping"
+            });
+
+        expect(response.status).toBe(503);
+        expect(response.body.error).toBe("auth_unavailable");
     });
 });

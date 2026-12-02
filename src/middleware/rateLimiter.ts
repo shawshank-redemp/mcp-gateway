@@ -8,7 +8,7 @@ const LIMIT = 100;               // max requests per window
 const windows = new Map<string, Map<number, number>>();
 
 export function rateLimiter(req: Request, res: Response, next: NextFunction) {
-    const clientId = (req.headers["x-client-id"] as string) || req.ip || "unknown";
+    const clientId = `user:${res.locals.userId}`;
     const now = Date.now();
     const currentSlot = Math.floor(now / SLOT_MS);
 

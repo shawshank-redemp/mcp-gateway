@@ -1,6 +1,27 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import request from "supertest";
+import { createHash } from "node:crypto";
+
+// Mock PostgreSQL authentication
+vi.mock("../db.js", () => ({
+    findUserByKeyHash: vi.fn(async (hash: string) => {
+        const shashankHash = createHash("sha256")
+            .update("good-key")
+            .digest("hex");
+
+        const rahulHash = createHash("sha256")
+            .update("rahul-key")
+            .digest("hex");
+
+        if (hash === shashankHash) return 1;
+        if (hash === rahulHash) return 2;
+
+        return undefined;
+    }),
+    getUpstreamToken: vi.fn(),
+    deleteUpstreamToken: vi.fn()
+}));
 
 import app from "../app.js";
 import { resetBuckets } from "../middleware/rateLimiter.js";
@@ -11,25 +32,54 @@ describe("Sliding Window Rate Limiter", () => {
     beforeEach(() => {
         resetBuckets();
         resetCircuitBreaker();
+
+        // Return a fresh successful response for every upstream request
+        vi.stubGlobal(
+            "fetch",
+            vi.fn().mockImplementation(() =>
+                Promise.resolve(
+                    new Response(
+                        JSON.stringify({
+                            jsonrpc: "2.0",
+                            id: 1,
+                            result: {}
+                        }),
+                        {
+                            status: 200,
+                            headers: {
+                                "Content-Type": "application/json"
+                            }
+                        }
+                    )
+                )
+            )
+        );
     });
 
     afterEach(() => {
         vi.restoreAllMocks();
+        vi.unstubAllGlobals();
     });
+
+    async function sendPing(apiKey: string) {
+        return request(app)
+            .post("/mcp")
+            .set("Authorization", `Bearer ${apiKey}`)
+            .send({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ping"
+            });
+    }
 
     it("allows 100 requests and rejects the 101st with Retry-After", async () => {
 
         for (let i = 0; i < 100; i++) {
-            const r = await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
-
-            expect(r.status).toBe(200);
+            const response = await sendPing("good-key");
+            expect(response.status).toBe(200);
         }
 
-        const blocked = await request(app)
-            .get("/health")
-            .set("x-client-id", "A");
+        const blocked = await sendPing("good-key");
 
         expect(blocked.status).toBe(429);
         expect(blocked.headers["retry-after"]).toBeDefined();
@@ -41,20 +91,14 @@ describe("Sliding Window Rate Limiter", () => {
         vi.spyOn(Date, "now").mockImplementation(() => now);
 
         for (let i = 0; i < 100; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            await sendPing("good-key");
         }
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(429);
+        expect((await sendPing("good-key")).status).toBe(429);
 
         now += 60_000;
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(200);
+        expect((await sendPing("good-key")).status).toBe(200);
     });
 
     it("does not count rejected (429) requests", async () => {
@@ -63,40 +107,30 @@ describe("Sliding Window Rate Limiter", () => {
         vi.spyOn(Date, "now").mockImplementation(() => now);
 
         for (let i = 0; i < 100; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            await sendPing("good-key");
         }
 
-        // These requests should all be rejected.
+        // These requests should all be rejected
         for (let i = 0; i < 50; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            expect((await sendPing("good-key")).status).toBe(429);
         }
 
         now += 60_000;
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(200);
+        expect((await sendPing("good-key")).status).toBe(200);
     });
 
-    it("keeps separate windows per client", async () => {
+    it("keeps separate windows per user", async () => {
 
         for (let i = 0; i < 100; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            await sendPing("good-key");
         }
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(429);
+        // Shashank's 101st request is rejected
+        expect((await sendPing("good-key")).status).toBe(429);
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "B")).status
-        ).toBe(200);
+        // Rahul still has his own rate limit
+        expect((await sendPing("rahul-key")).status).toBe(200);
     });
 
     it("allows requests when older slots leave the rolling window", async () => {
@@ -106,9 +140,7 @@ describe("Sliding Window Rate Limiter", () => {
 
         // 60 requests at t = 0
         for (let i = 0; i < 60; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            await sendPing("good-key");
         }
 
         // Move forward 30 seconds
@@ -116,22 +148,17 @@ describe("Sliding Window Rate Limiter", () => {
 
         // 40 more requests at t = 30 seconds
         for (let i = 0; i < 40; i++) {
-            await request(app)
-                .get("/health")
-                .set("x-client-id", "A");
+            await sendPing("good-key");
         }
 
-        // Total = 100, so the next request is rejected.
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(429);
+        // Total = 100, so next request is rejected
+        expect((await sendPing("good-key")).status).toBe(429);
 
-        // Move to t = 61 seconds. The first 60 requests have expired.
+        // Move to t = 61 seconds
         now += 31_000;
 
-        expect(
-            (await request(app).get("/health").set("x-client-id", "A")).status
-        ).toBe(200);
+        // First 60 requests have expired
+        expect((await sendPing("good-key")).status).toBe(200);
     });
 
 });
