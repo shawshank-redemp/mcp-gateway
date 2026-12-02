@@ -18,7 +18,8 @@ describe("retry", () => {
 
         const result = await retry(operation, {
             maxRetries: 2,
-            initialDelay: 100
+            initialDelay: 100,
+            deadline: Date.now() + 10000
         });
 
         expect(result).toBe("success");
@@ -40,7 +41,8 @@ describe("retry", () => {
 
         const promise = retry(operation, {
             maxRetries: 2,
-            initialDelay: 100
+            initialDelay: 100,
+            deadline: Date.now() + 10000
         });
 
         await vi.runAllTimersAsync();
@@ -56,7 +58,8 @@ describe("retry", () => {
 
         const promise = retry(operation, {
             maxRetries: 2,
-            initialDelay: 100
+            initialDelay: 100,
+            deadline: Date.now() + 10000
         });
 
         const assertion = expect(promise).rejects.toThrow("Upstream failed");
