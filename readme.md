@@ -1,156 +1,108 @@
-# MCP Gateway Reliability Proxy
+# MCP Gateway
 
-A TypeScript-based HTTP gateway that sits in front of upstream MCP-style services, adding reliability mechanisms to protect against upstream failures.
+A small gateway that sits between MCP clients and an MCP server. It adds per-user auth, sliding-window rate limiting, safe retries with a single request deadline, a circuit breaker, and automatic recovery when an upstream server rejects a user's stored token.
+
+Built in TypeScript (Node.js, Express), with Postgres for identity and credentials.
 
 ## Architecture
 
 ```text
-      Incoming HTTP Request
-                |
-                v
-       MCP Gateway (3000)
-                |
-       +--------+---------+
-       |        |         |
-   Rate      Circuit    Retry
-  Limiter    Breaker   + Timeout
-       |        |         |
-       +--------+---------+
-                |
-                v
-       Mock Upstream (4001)
-                |
-                v
-          HTTP Response
+MCP client
+    │  POST /mcp  (JSON-RPC 2.0, Authorization: Bearer <api-key>)
+    ▼
+┌──────────────────────── MCP Gateway :3000 ────────────────────────┐
+│ 1. API key auth        → who is calling? (key hash → user)         │
+│ 2. JSON-RPC validation → reject malformed requests (-32600)        │
+│ 3. Rate limiter        → 100 req/min per user, sliding window      │
+│ 4. Circuit breaker     → stop calling a failing upstream           │
+│ 5. Upstream token      → attach this user's token for the server   │
+│ 6. Forward + retry     → 8s total deadline, retry safe methods only│
+│ 7. 401 recovery        → drop stale token, return reconnect_required│
+└────────────────────────────────────────────────────────────────────┘
+    │                                   │
+    ▼                                   ▼
+MCP server :4001                   Postgres
+(get_weather, create_note)         users, api_keys, upstream_tokens
 ```
 
-## Features
+There are two kinds of credentials:
 
-### 1. Rate Limiting
-- Token Bucket algorithm.
-- Allows a burst of up to 5 requests.
-- Refills at 1 token per second.
-- Returns HTTP 429 when the bucket is empty.
+- **Client → gateway:** an API key. Only its SHA-256 hash is stored, in `api_keys`.
+- **Gateway → MCP server:** a per-user upstream token, stored in `upstream_tokens`.
 
-### 2. Circuit Breaker
-Implements three states:
+The client's API key is never forwarded upstream.
 
-- **CLOSED:** Requests are allowed.
-- **OPEN:** Requests are rejected after 3 consecutive failed gateway operations.
-- **HALF_OPEN:** After 10 seconds, one trial request is allowed to test upstream recovery.
+## Getting started
 
-Returns HTTP 503 when the circuit is open or a trial request is already in progress.
-
-### 3. Retry Mechanism
-- Maximum 2 retries after the initial attempt.
-- Exponential backoff.
-- Random jitter to avoid synchronized retries.
-- Retries thrown errors and upstream HTTP 5xx responses.
-
-### 4. Upstream Timeout
-- Uses `AbortSignal.timeout(5000)`.
-- Aborts upstream requests that exceed 5 seconds.
-- Timeout failures are handled by the retry mechanism.
-
-## Tech Stack
-
-- TypeScript
-- Node.js
-- Express.js
-- Vitest
-- Supertest
-
-## Project Structure
-
-```text
-mcp-gateway-reliability/
-├── src/
-│   ├── middleware/
-│   │   ├── circuitBreaker.ts
-│   │   ├── rateLimiter.ts
-│   │   └── timeout.ts
-│   ├── tests/
-│   │   ├── app.test.ts
-│   │   ├── circuitbreaker.test.ts
-│   │   ├── rateLimiter.test.ts
-│   │   └── retry.test.ts
-│   ├── utils/
-│   │   └── retry.ts
-│   ├── app.ts
-│   ├── index.ts
-│   └── mock-upstream.ts
-├── package.json
-└── tsconfig.json
-```
-
-## Getting Started
-
-### 1. Install dependencies
+Requirements: Node.js 20+ and Docker.
 
 ```bash
 npm install
+docker compose up -d          # Postgres; schema is applied on first start
+npm run seed                  # creates alice and bob with API keys + upstream tokens
 ```
 
-### 2. Start the mock upstream server
+In two more terminals:
 
 ```bash
-npx tsx src/mock-upstream.ts
+MODE=ok npx tsx src/mcp-server.ts    # MCP server on :4001 (MODE=ok | slow | error)
+npm run dev                           # gateway on :3000
 ```
 
-Runs on port `4001`.
-
-### 3. Start the gateway
-
-In another terminal:
+Call a tool through the gateway as Alice:
 
 ```bash
-npm run dev
+curl -s localhost:3000/mcp \
+  -H "Authorization: Bearer alice-key" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{"city":"Bangalore"}}}'
 ```
 
-Runs on port `3000`.
+## Demo: revoked token recovery
 
-### 4. Send a request
+1. Call `tools/list` as Alice. It works.
+2. Revoke Alice's token on the MCP server:
+   `curl -X POST "localhost:4001/revoke?token=tok-alice"`
+3. Call again as Alice. The gateway returns `401 {"error": "reconnect_required"}` and deletes Alice's row from `upstream_tokens`.
+4. Call again. It fails immediately with `reconnect_required`, and the MCP server logs show no request.
+5. Call as Bob (`bob-key`). It still works. One user's bad token does not affect anyone else.
 
-```bash
-curl -i -X POST http://localhost:3000/mcp \
--H "Content-Type: application/json" \
--d '{"tool":"get_weather","city":"Bangalore"}'
-```
+Run `npm run seed` to reset.
+
+Other modes to try:
+
+- `MODE=slow`: the server takes 10s to respond, so the gateway returns `504` after its 8s deadline.
+- `MODE=error`: the server returns 500. `tools/list` is retried and `tools/call` is not. After 3 failures the circuit opens and the gateway returns `503`.
+
+## Design decisions
+
+**Sliding-window rate limiting.** Each user gets 100 requests per rolling minute, counted in six 10-second slots. Compared with a fixed one-minute window, this caps the burst at a window boundary. It uses only 6 counters per user, rather than one timestamp per request. A request is counted when it is admitted, so failed upstream calls count but rejected (429) requests don't. A client that keeps retrying therefore can't lock itself out. Responses include `Retry-After`.
+
+**One deadline across all retries.** Per-attempt timeouts add up across retries, so a request could hang for about 15s. Instead, each request gets one 8-second budget. Every attempt and every backoff wait comes out of it, and when it runs out the gateway returns `504`.
+
+**Never retry `tools/call`.** A tool call can have side effects (e.g. `create_note`), and MCP has no idempotency keys, so retrying could run it twice. Only `initialize`, `tools/list` and `ping` are retried (2 retries, exponential backoff with jitter), and only on 5xx, network errors or timeouts. Any unknown method gets no retries by default.
+
+**Circuit breaker only counts server failures.** 5xx responses, network errors and timeouts count as failures. A 2xx response, including a tool result with `isError: true`, counts as success, because the server is healthy and only the tool failed. 4xx responses are neutral. In particular, an upstream `401` means one user's token is bad, not that the server is down, so it must not block other users.
+
+**Reconnect recovery.** When the upstream rejects a user's token, the gateway deletes it and returns `reconnect_required` rather than failing on every call. Later calls fail fast without a round trip to the server. A missing token returns the same error, so clients handle one case.
+
+**Hashed API keys.** Only SHA-256 hashes are stored, so a database leak doesn't expose usable keys. Keys are revoked with `revoked_at` rather than deleted, to keep the history. If the database is unavailable, auth returns `503`, not `401`: the user's key isn't wrong, the system is.
 
 ## Testing
 
-Run the test suite:
-
 ```bash
-npm test
-```
-
-Check TypeScript compilation:
-
-```bash
+npm test             # Vitest + Supertest; db.test.ts needs Postgres running
 npx tsc --noEmit
 ```
 
-Tests cover rate limiting, circuit breaker state transitions, retry behavior, and gateway integration.
+The tests cover auth (missing, invalid and valid keys, and the database being down), per-user rate limits, safe retries, the circuit breaker staying closed on upstream 401s, token deletion on 401, and fail-fast when a token is missing.
 
-## Current Limitations
+## Limitations and next steps
 
-- The mock upstream simulates an HTTP service; it is not a fully MCP-protocol-compliant server.
-- Rate limiter and circuit breaker state are stored in memory and are not shared across gateway instances.
-- The upstream URL is currently hardcoded.
-- Retries of POST requests require care in production because an operation may execute more than once. Idempotency protection is important.
-- Redis-backed distributed rate limiting, production observability, and multi-upstream routing are future improvements.
-
-## Future Improvements
-
-- Redis-backed distributed token bucket.
-- Prometheus metrics and Grafana dashboards.
-- Load testing with k6.
-- Configurable upstream routing.
-- Request correlation IDs and structured logging.
-- Idempotency protection for retried operations.
-
----
-
-**Project:** MCP Gateway Reliability Proxy  
-**Focus:** Backend reliability, fault tolerance, and resilient HTTP request handling.
+- **Single instance:** rate-limit counters and circuit-breaker state live in memory. Next step: Redis with an atomic Lua script, so limits hold across instances.
+- **Upstream tokens are stored in plaintext.** In production they should be encrypted at rest.
+- **One upstream** (`demo-server`) with one global circuit breaker. Next: multiple upstreams with a breaker per upstream.
+- **Per-tool rate limits** (e.g. stricter limits on side-effecting tools).
+- **A real OAuth flow** to obtain upstream tokens, with refresh, instead of seeded tokens.
+- **SSE passthrough:** the server currently replies with plain JSON (`enableJsonResponse: true`).
+- **Observability:** OpenTelemetry tracing per tool call, plus an audit log table.

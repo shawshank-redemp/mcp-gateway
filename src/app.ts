@@ -54,6 +54,8 @@ app.post(
             body.jsonrpc !== "2.0" ||
             typeof body.method !== "string"
         ) {
+            recordNeutral();
+
             return res.status(400).json({
                 jsonrpc: "2.0",
                 id: null,
@@ -79,6 +81,8 @@ app.post(
                 "Failed to retrieve upstream token:",
                 error
             );
+
+            recordNeutral();
 
             return res.status(503).json({
                 error: "upstream_auth_unavailable"
@@ -175,6 +179,8 @@ app.post(
                 upstreamResponse.status < 300
             ) {
                 recordSuccess();
+            } else {
+                recordNeutral();
             }
 
             // 8. Other 4xx responses are neutral
