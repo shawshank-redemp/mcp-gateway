@@ -14,6 +14,9 @@ const PORT = 4001;
 
 const MODE = process.env.MODE ?? "ok";
 
+// Demo upstream tokens
+const validTokens = new Set(["tok-alice", "tok-bob"]);
+
 // ------------------------------------
 // 2. In-memory note storage
 // ------------------------------------
@@ -119,10 +122,27 @@ app.post("/mcp", async (req: Request, res: Response) => {
 
     console.log("MCP request received:", req.body);
 
+    // --------------------------------
+    // Authenticate upstream token
+    // --------------------------------
+
+    const auth = req.headers.authorization ?? "";
+
+    const token = auth.startsWith("Bearer ")
+        ? auth.slice(7)
+        : "";
+
+    if (!validTokens.has(token)) {
+        return res.status(401).json({
+            error: "invalid_token"
+        });
+    }
+
     try {
 
+        // --------------------------------
         // MODE: error
-        // Simulate an upstream HTTP 500 failure
+        // --------------------------------
 
         if (MODE === "error") {
             console.log("MODE=error: returning HTTP 500");
@@ -130,16 +150,14 @@ app.post("/mcp", async (req: Request, res: Response) => {
             return res.status(500).end();
         }
 
+        // --------------------------------
         // MODE: slow
-        // Simulate a slow upstream server
+        // --------------------------------
 
         if (MODE === "slow") {
             console.log("MODE=slow: delaying response by 10 seconds");
 
             await sleep(10_000);
-
-            // The gateway might have already cancelled
-            // its outgoing request during this delay.
 
             if (res.destroyed) {
                 console.log("Client disconnected before response");
@@ -147,28 +165,38 @@ app.post("/mcp", async (req: Request, res: Response) => {
             }
         }
 
-        // Create a fresh MCP server for this request
+        // --------------------------------
+        // Create MCP server
+        // --------------------------------
 
         const server = createMcpServer();
 
-        // Create a fresh stateless transport
+        // --------------------------------
+        // Create stateless transport
+        // --------------------------------
 
         const transport = new StreamableHTTPServerTransport({
-             enableJsonResponse: true
+            enableJsonResponse: true
         });
 
-        // Clean up after the HTTP response closes
+        // --------------------------------
+        // Clean up after response closes
+        // --------------------------------
 
         res.on("close", () => {
             void transport.close();
             void server.close();
         });
 
-        // Connect the MCP server to the transport
+        // --------------------------------
+        // Connect server and transport
+        // --------------------------------
 
         await server.connect(transport);
 
-        // Let the SDK handle the incoming MCP request
+        // --------------------------------
+        // Handle incoming MCP request
+        // --------------------------------
 
         await transport.handleRequest(req, res, req.body);
 
@@ -187,11 +215,26 @@ app.post("/mcp", async (req: Request, res: Response) => {
 });
 
 // ------------------------------------
-// 7. Start server
+// 7. Revoke upstream token
+// ------------------------------------
+
+app.post("/revoke", (req: Request, res: Response) => {
+
+    const token = String(req.query.token ?? "");
+
+    validTokens.delete(token);
+
+    return res.json({
+        revoked: token
+    });
+
+});
+
+// ------------------------------------
+// 8. Start server
 // ------------------------------------
 
 app.listen(PORT, () => {
     console.log(`MCP server running at http://localhost:${PORT}/mcp`);
     console.log(`Current MODE: ${MODE}`);
 });
-

@@ -1,7 +1,7 @@
 
 import express from "express";
 import { apiKeyAuth } from "./middleware/auth.js";
-
+import { getUpstreamToken } from "./db.js";
 import {
     circuitBreaker,
     recordSuccess,
@@ -58,6 +58,25 @@ app.post(
                 }
             });
         }
+        const userId = res.locals.userId as number;
+
+            let upstreamToken: string | undefined;
+
+            try {
+                upstreamToken = await getUpstreamToken(userId, "demo-server");
+            } catch (error) {
+                console.error("Failed to retrieve upstream token:", error);
+
+                return res.status(503).json({
+                    error: "upstream_auth_unavailable"
+                });
+            }
+
+            if (!upstreamToken) {
+                return res.status(401).json({
+                    error: "reconnect_required"
+                });
+            }
 
         // 2. Decide retry count based on MCP method
         const method = body.method;
@@ -76,9 +95,10 @@ app.post(
                     const upstream = await fetch(UPSTREAM_URL, {
                         method: "POST",
                         headers: {
-                            "Content-Type": "application/json",
-                            "Accept": "application/json, text/event-stream"
-                        },
+                        "Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream",
+                        "Authorization": `Bearer ${upstreamToken}`
+                    },
                         body: JSON.stringify(body),
                         signal
                     });
